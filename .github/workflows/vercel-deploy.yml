@@ -24,6 +24,10 @@
 # So a caller can listen to pushes on every branch, and creating a custom environment
 # named after the branch, with its domain, in Vercel is all it takes.
 #
+# Each deploy is listed under the repository's Deployments, in an environment named after
+# Vercel's and the project ("Production – neo-bootcamp", "Preview – …", "dev – …"), with its
+# status and address. A push that has nowhere to deploy lists nothing.
+#
 # Each deploy writes its address to the job summary. A preview or staging deploy also
 # gets a shareable link, which opens it without a Vercel seat, and a pull request gets
 # one comment per project with both, updated on every push.
@@ -73,9 +77,65 @@ on:
 
 permissions: {}
 
+# Where to deploy, read by both jobs below.
+env:
+  PROD: ${{ github.event_name == 'push' && (inputs.production-branch == '' || github.ref_name == inputs.production-branch) && '--prod' || '' }}
+  TEAM: ${{ inputs.team }}
+
 jobs:
+  # The deploy job's GitHub environment (what the repository lists under Deployments) must
+  # be named before that job starts, so where each project goes is decided here first.
+  plan:
+    name: Plan
+    runs-on: ${{ vars.RUNNER || fromJSON('["self-hosted","vercel"]') }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has-targets: ${{ steps.plan.outputs.has-targets }}
+    env:
+      T: ${{ secrets.VERCEL_TOKEN }}
+      # A push to a branch other than production, whose domains must follow it.
+      BRANCH_PUSH: ${{ github.event_name == 'push' && inputs.production-branch != '' && github.ref_name != inputs.production-branch }}
+      PROJECTS: ${{ inputs.projects }}
+    steps:
+      # Vercel's Git integration moved branch domains; CLI deploys carry no branch, so the
+      # deploy job does it, with the domains found here.
+      - name: Find where each project deploys
+        id: plan
+        run: |
+          api=https://api.vercel.com
+          auth="Authorization: Bearer $T"
+          targets='[]'
+          for project in $(jq -r '.[]' <<< "$PROJECTS"); do
+            environment=Preview target='' domains=''
+            if [ -n "$PROD" ]; then
+              environment=Production
+            elif [ "$BRANCH_PUSH" = true ]; then
+              custom=$(curl -fsS -H "$auth" "$api/v9/projects/$project/custom-environments?slug=$TEAM" |
+                jq -r --arg b "$GITHUB_REF_NAME" '[.environments[] | select(.slug == $b) | .slug][0] // empty')
+              if [ -n "$custom" ]; then
+                environment=$custom target="--environment=$custom"
+              else
+                domains=$(curl -fsS -H "$auth" "$api/v9/projects/$project/domains?slug=$TEAM&limit=100" |
+                  jq -r --arg b "$GITHUB_REF_NAME" '[.domains[] | select(.gitBranch == $b) | .name] | join(" ")')
+                if [ -z "$domains" ]; then
+                  echo "$project: no custom environment or domain for $GITHUB_REF_NAME, nothing to deploy"
+                  continue
+                fi
+              fi
+            fi
+            echo "$project: $environment${domains:+ ($domains)}"
+            targets=$(jq -c --arg p "$project" --arg e "$environment" --arg t "$target" --arg d "$domains" \
+              '. + [{project: $p, environment: $e, target: $t, domains: $d}]' <<< "$targets")
+          done
+          echo "matrix=$(jq -c '{include: .}' <<< "$targets")" >> "$GITHUB_OUTPUT"
+          echo "has-targets=$(jq 'length > 0' <<< "$targets")" >> "$GITHUB_OUTPUT"
+
   deploy:
     name: Deploy ${{ matrix.project }}
+    needs: plan
+    if: needs.plan.outputs.has-targets == 'true'
     # The org's self-hosted runner unless the calling repo sets the variable RUNNER
     # (e.g. ubuntu-latest while hosted minutes are left).
     # The job only uploads; Vercel builds.
@@ -83,62 +143,38 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # Lists the deploy under the repository's Deployments, named like Vercel's Git integration
+    # named them. A preview links to its share link, since its address asks for a Vercel seat.
+    environment:
+      name: ${{ matrix.environment }} – ${{ matrix.project }}
+      url: ${{ steps.share.outputs.url || steps.deploy.outputs.url }}
     strategy:
       fail-fast: false
-      matrix:
-        project: ${{ fromJSON(inputs.projects) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       T: ${{ secrets.VERCEL_TOKEN }}
-      PROD: ${{ github.event_name == 'push' && (inputs.production-branch == '' || github.ref_name == inputs.production-branch) && '--prod' || '' }}
-      # A push to a branch other than production, whose domains must follow it.
-      BRANCH_PUSH: ${{ github.event_name == 'push' && inputs.production-branch != '' && github.ref_name != inputs.production-branch }}
-      TEAM: ${{ inputs.team }}
       PROJECT: ${{ matrix.project }}
+      TARGET: ${{ matrix.target }}
       HAS_APP_KEY: ${{ secrets.REVIEWER_APP_KEY != '' }}
     steps:
-      # Vercel's Git integration moved branch domains; CLI deploys carry no branch, so do it here.
-      - name: Find where the branch deploys
-        id: domains
-        if: env.BRANCH_PUSH == 'true'
-        run: |
-          api=https://api.vercel.com
-          auth="Authorization: Bearer $T"
-          env=$(curl -fsS -H "$auth" "$api/v9/projects/$PROJECT/custom-environments?slug=$TEAM" |
-            jq -r --arg b "$GITHUB_REF_NAME" '[.environments[] | select(.slug == $b) | .slug][0] // empty')
-          if [ -n "$env" ]; then
-            echo "Custom environment $env"
-            echo "TARGET=--environment=$env" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          names=$(curl -fsS -H "$auth" "$api/v9/projects/$PROJECT/domains?slug=$TEAM&limit=100" |
-            jq -r --arg b "$GITHUB_REF_NAME" '[.domains[] | select(.gitBranch == $b) | .name] | join(" ")')
-          echo "${names:-No custom environment or domain for $GITHUB_REF_NAME, nothing to deploy}"
-          echo "names=$names" >> "$GITHUB_OUTPUT"
-          [ -n "$names" ] || echo "SKIP=true" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.SKIP != 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: env.SKIP != 'true'
         with:
           node-version: 24
 
       # Without git metadata Vercel can't match the commit author to a team member,
       # which is what blocks deploys by people without a seat (CLI deploys included).
-      - if: env.SKIP != 'true'
-        run: rm -rf .git
+      - run: rm -rf .git
 
       - name: Link the Vercel project
-        if: env.SKIP != 'true'
         run: npx -y vercel@latest link --yes --project "$PROJECT" --scope "$TEAM" --token "$T"
 
       # No --prebuilt: Vercel builds, so this job costs no build minutes here.
       # --meta keeps who and what triggered the deploy, since the creator is always the token owner.
       - name: Deploy
         id: deploy
-        if: env.SKIP != 'true'
         run: |
           url=$(npx -y vercel@latest deploy $PROD $TARGET --token "$T" \
             --meta actor="$GITHUB_ACTOR" \
@@ -167,10 +203,10 @@ jobs:
           retention-days: 1
 
       - name: Move the branch's domains to this deploy
-        if: steps.domains.outputs.names != '' && env.SKIP != 'true'
+        if: matrix.domains != ''
         env:
           URL: ${{ steps.deploy.outputs.url }}
-          DOMAINS: ${{ steps.domains.outputs.names }}
+          DOMAINS: ${{ matrix.domains }}
         run: |
           api=https://api.vercel.com
           auth="Authorization: Bearer $T"
@@ -187,7 +223,7 @@ jobs:
       # The link is a nicety: a slow or failing Vercel API must not fail a deploy that worked.
       - name: Create a share link
         id: share
-        if: env.SKIP != 'true' && env.PROD == ''
+        if: env.PROD == ''
         continue-on-error: true
         timeout-minutes: 3
         env:
@@ -205,7 +241,6 @@ jobs:
           if [ -n "$secret" ]; then echo "url=$URL/?_vercel_share=$secret" >> "$GITHUB_OUTPUT"; else echo "No share link"; fi
 
       - name: Write the summary
-        if: env.SKIP != 'true'
         env:
           URL: ${{ steps.deploy.outputs.url }}
           SHARE: ${{ steps.share.outputs.url }}
@@ -228,7 +263,7 @@ jobs:
       # once the organization tightens it).
       - name: Token for the pull request comment
         id: app
-        if: env.SKIP != 'true' && github.event_name == 'pull_request' && env.HAS_APP_KEY == 'true'
+        if: github.event_name == 'pull_request' && env.HAS_APP_KEY == 'true'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: Iv23li42QnUpk2HKQHot
